@@ -276,7 +276,7 @@ configure_dongle()
     # The manager may have just reactivated the dongle profile; allow a lease.
     echo "[*] Waiting for a USB router lease in table $lte_table (up to $((12 * poll)) seconds)..."
     for i in $(seq 1 12); do
-        gateway="$(ip -4 route show table "$lte_table" default 2>/dev/null | awk 'NR==1 {print $3}')"
+        gateway="$(ip -4 route show table "$lte_table" default 2>/dev/null | awk 'NR==1 {print $3}' || true)"
         [[ -z "$gateway" ]] || break
         sleep "$poll"
     done
