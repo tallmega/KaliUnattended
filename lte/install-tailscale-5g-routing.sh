@@ -14,6 +14,12 @@ set -Eeuo pipefail
 # Tailscale chooses direct, Peer Relay, or DERP within the selected underlay.
 #
 
+ROUTING_VERSION="2026.11.30.2"
+if [[ "${1:-}" == --version ]]; then
+    printf '%s\n' "$ROUTING_VERSION"
+    exit 0
+fi
+
 LTE_TABLE=200
 LTE_TABLE_NAME="fiveg"
 TS_RULE_PRIORITY=1000
@@ -315,9 +321,9 @@ configure_dongle()
         return 0
     fi
 
-    # First-use consent and a nearly exhausted login counter are visible
-    # without authentication on the IK511. Do not spend a password attempt
-    # while either condition needs operator attention.
+    # First-use privacy state and the login counter are visible without
+    # authentication on the IK511. Never spend a password attempt while the
+    # counter is nearly exhausted.
     if ! prelogin="$("$tool" prelogin-status 2>&1)"; then
         echo "[!] Could not check dongle first-use/login state ($driver); LAN left unchanged."
         echo "    No login attempted; inspect the dongle Web UI before retrying."
@@ -327,11 +333,6 @@ configure_dongle()
     privacy="$(jq -r '.privacy_flag // empty' <<< "$prelogin" 2>/dev/null || true)"
     remaining="$(jq -r '.login_remaining // empty' <<< "$prelogin" 2>/dev/null || true)"
     locked="$(jq -r '.locked_remaining // empty' <<< "$prelogin" 2>/dev/null || true)"
-    if [[ "$privacy" == 0 ]]; then
-        echo "[!] Dongle first-use privacy prompt is pending; LAN left unchanged."
-        echo "    No login attempted. Review and accept it in the dongle Web UI, then rerun --dongle-only."
-        return 0
-    fi
     if [[ "$locked" =~ ^[0-9]+$ ]] && (( locked > 0 )); then
         echo "[!] Dongle login is locked for $locked more seconds; LAN left unchanged. No login attempted."
         return 0
@@ -357,6 +358,33 @@ configure_dongle()
         echo "    Later: sudo $0 --dongle-only --dongle-password '<label password>'"
         return 0
     fi
+    if [[ "$privacy" == 0 ]]; then
+        echo "[*] Accepting dongle first-use privacy prompt ($driver)"
+        if ! "$tool" accept-privacy; then
+            echo "[!] Dongle privacy acceptance failed; LAN left unchanged. No login attempted."
+            return 0
+        fi
+        if ! prelogin="$("$tool" prelogin-status 2>&1)"; then
+            echo "[!] Could not verify dongle privacy state; LAN left unchanged. No login attempted."
+            printf '%s\n' "$prelogin" | tail -n 2
+            return 0
+        fi
+        privacy="$(jq -r '.privacy_flag // empty' <<< "$prelogin" 2>/dev/null || true)"
+        remaining="$(jq -r '.login_remaining // empty' <<< "$prelogin" 2>/dev/null || true)"
+        locked="$(jq -r '.locked_remaining // empty' <<< "$prelogin" 2>/dev/null || true)"
+        if [[ "$privacy" != 1 ]]; then
+            echo "[!] Dongle privacy flag is still $privacy; LAN left unchanged. No login attempted."
+            return 0
+        fi
+        if [[ "$locked" =~ ^[0-9]+$ ]] && (( locked > 0 )); then
+            echo "[!] Dongle login is locked for $locked more seconds; LAN left unchanged. No login attempted."
+            return 0
+        fi
+        if [[ "$remaining" =~ ^[0-9]+$ ]] && (( remaining <= 1 )); then
+            echo "[!] Dongle reports $remaining login attempt(s) remaining; LAN left unchanged. No login attempted."
+            return 0
+        fi
+    fi
     if ! current="$(DONGLE_PASSWORD="$password" "$tool" get-lan 2>&1)"; then
         echo "[!] Dongle login or get-lan failed ($driver); LAN left unchanged."
         echo "    Not retrying automatically; check the specific error below."
@@ -379,7 +407,7 @@ configure_dongle()
     fi
     for i in $(seq 1 24); do
         sleep "$poll"
-        gateway="$(ip -4 route show table "$lte_table" default 2>/dev/null | awk 'NR==1 {print $3}')"
+        gateway="$(ip -4 route show table "$lte_table" default 2>/dev/null | awk 'NR==1 {print $3}' || true)"
         if [[ "$gateway" == "$target" ]]; then
             echo "[*] Dongle now leases the appliance via $target"
             return 0
@@ -397,10 +425,11 @@ while (( $# )); do
     case "$1" in
         --logon-only) mode=logon ;;                      # refresh login output only
         --dongle-only) mode=dongle ;;                    # standardise the dongle LAN only
+        --routing-only) mode=routing ;;                  # update routing without restarting Tailscale or changing dongle LAN
         --dongle-password) shift; dongle_password="${1:-}" ;;
         --dongle-password=*) dongle_password="${1#*=}" ;;
         *)
-            echo "Usage: $0 [--logon-only | --dongle-only] [--dongle-password <label password>]" >&2
+            echo "Usage: $0 [--logon-only | --dongle-only | --routing-only] [--dongle-password <label password>]" >&2
             exit 1
             ;;
     esac
@@ -417,16 +446,20 @@ if [[ "$mode" == dongle ]]; then
 fi
 [[ -d /run/systemd/system ]] || { echo "[!] ERROR: systemd must be PID 1" >&2; exit 1; }
 
-echo "[*] Installing dependencies..."
-
-apt-get update
-apt-get install -y \
-    curl \
-    jq \
-    iproute2 \
-    network-manager \
-    util-linux \
-    udev
+dependencies=(curl jq iproute2 network-manager util-linux udev)
+missing_dependencies=()
+for package in "${dependencies[@]}"; do
+    if [[ "$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)" != "install ok installed" ]]; then
+        missing_dependencies+=("$package")
+    fi
+done
+if (( ${#missing_dependencies[@]} )); then
+    echo "[*] Installing missing dependencies: ${missing_dependencies[*]}"
+    apt-get update
+    apt-get install -y --no-upgrade --no-install-recommends "${missing_dependencies[@]}"
+else
+    echo "[*] All dependencies are installed; skipping apt"
+fi
 
 #
 # Install Tailscale if it isn't already installed.
@@ -542,17 +575,91 @@ fi
 # Without this binding, NetworkManager may attach the customer's generic
 # Ethernet profile to the USB router first after a reboot.
 # BEGIN INSTALL_NM_FUNCTION
+migrate_simple_ifupdown_customer()
+{
+    local customer_if="$1" interfaces="${TAILSCALE_5G_INTERFACES_FILE:-/etc/network/interfaces}"
+    local interfaces_dir="${TAILSCALE_5G_INTERFACES_DIR:-/etc/network/interfaces.d}"
+    local nm_dropin_dir="${TAILSCALE_5G_NM_DROPIN_DIR:-/etc/NetworkManager/conf.d}"
+    local backup managed nm_dropin
+    managed="$(nmcli -g GENERAL.NM-MANAGED device show "$customer_if" 2>/dev/null || true)"
+    [[ "$managed" == "yes" ]] && return 0
+    if [[ "$managed" != "no" ]]; then
+        echo "[!] Cannot determine whether NetworkManager manages $customer_if" >&2
+        return 1
+    fi
+
+    # Fresh Kali images may still give the customer port to ifupdown. Only
+    # migrate the stock two-line DHCP stanza; stop on custom configurations.
+    if [[ ! -f "$interfaces" ]] ||
+        ! grep -qx "allow-hotplug $customer_if" "$interfaces" ||
+        ! grep -qx "iface $customer_if inet dhcp" "$interfaces" ||
+        grep -RqsE "^[[:space:]]*(auto|allow-hotplug|iface)[[:space:]].*\b${customer_if}\b" \
+            "$interfaces_dir" 2>/dev/null ||
+        ! awk -v dev="$customer_if" '
+            $1 == "iface" && $2 == dev {
+                if ($3 != "inet" || $4 != "dhcp" || NF != 4) exit 1
+                in_stanza=1; next
+            }
+            in_stanza && /^[[:space:]]+[^#[:space:]]/ { exit 1 }
+            in_stanza && $1 ~ /^(auto|allow-hotplug|iface|source)$/ { in_stanza=0 }
+        ' "$interfaces"; then
+        echo "[!] $customer_if is unmanaged by NetworkManager; migrate its custom ifupdown configuration before installing" >&2
+        return 1
+    fi
+
+    backup="${interfaces}.tailscale-5g-$(date +%Y%m%d%H%M%S).bak"
+    nm_dropin="${nm_dropin_dir}/90-tailscale-customer-${customer_if}.conf"
+    if [[ -e "$nm_dropin" ]]; then
+        echo "[!] Refusing to overwrite existing NetworkManager configuration: $nm_dropin" >&2
+        return 1
+    fi
+    cp -a "$interfaces" "$backup"
+    echo "[*] Moving stock $customer_if DHCP configuration from ifupdown to NetworkManager (backup: $backup)"
+    ifdown "$customer_if" >/dev/null 2>&1 || true
+    sed -i -e "/^allow-hotplug ${customer_if}$/d" -e "/^iface ${customer_if} inet dhcp$/d" "$interfaces"
+    install -d -m 0755 "$nm_dropin_dir"
+    cat > "$nm_dropin" <<EOF
+[device-ct-customer-${customer_if}]
+match-device=interface-name:${customer_if}
+managed=1
+EOF
+    if ! systemctl restart NetworkManager ||
+       ! nmcli device set "$customer_if" managed yes ||
+       [[ "$(nmcli -g GENERAL.NM-MANAGED device show "$customer_if" 2>/dev/null || true)" != "yes" ]]; then
+        cp -a "$backup" "$interfaces"
+        rm -f "$nm_dropin"
+        systemctl restart NetworkManager || true
+        ifup "$customer_if" >/dev/null 2>&1 || true
+        echo "[!] NetworkManager did not take over $customer_if; restored $interfaces" >&2
+        return 1
+    fi
+}
+
 ensure_customer_nm_profile()
 {
-    local customer_if="$1" conn bound dedicated="ct-customer-${1}"
+    local customer_if="$1" conn bound uuid dedicated="ct-customer-${1}"
+    migrate_simple_ifupdown_customer "$customer_if"
     conn="$(nmcli -g GENERAL.CONNECTION device show "$customer_if" 2>/dev/null || true)"
+    if [[ -z "$conn" || "$conn" == "--" ]]; then
+        while IFS= read -r uuid; do
+            [[ -n "$uuid" ]] || continue
+            bound="$(nmcli -g connection.interface-name connection show "$uuid" 2>/dev/null || true)"
+            if [[ "$bound" == "$customer_if" ]]; then
+                conn="$(nmcli -g connection.id connection show "$uuid")"
+                break
+            fi
+        done < <(nmcli -g UUID connection show)
+    fi
     if [[ -n "$conn" && "$conn" != "--" ]]; then
         bound="$(nmcli -g connection.interface-name connection show "$conn" 2>/dev/null || true)"
         if [[ "$bound" != "$customer_if" ]]; then
             echo "[*] Binding customer NetworkManager profile '$conn' to $customer_if"
             nmcli connection modify "$conn" connection.interface-name "$customer_if"
         fi
-        nmcli connection modify "$conn" connection.autoconnect yes
+        nmcli connection modify "$conn" connection.autoconnect yes \
+            ipv4.ignore-auto-dns no ipv4.dns-priority -100 \
+            ipv6.dns-priority -100
+        nmcli device reapply "$customer_if" >/dev/null 2>&1 || true
         return 0
     fi
 
@@ -560,16 +667,23 @@ ensure_customer_nm_profile()
         echo "[*] Creating customer DHCP profile '$dedicated' bound to $customer_if"
         nmcli connection add type ethernet ifname "$customer_if" con-name "$dedicated" \
             connection.autoconnect yes ipv4.method auto ipv4.route-table 0 \
-            ipv4.never-default no ipv4.ignore-auto-dns no ipv6.method auto
+            ipv4.never-default no ipv4.ignore-auto-dns no \
+            ipv4.dns-priority -100 ipv6.method auto ipv6.dns-priority -100
     fi
     bound="$(nmcli -g connection.interface-name connection show "$dedicated" 2>/dev/null || true)"
     if [[ "$bound" != "$customer_if" ]]; then
         echo "[!] Customer profile '$dedicated' is not bound to $customer_if" >&2
         return 1
     fi
-    nmcli connection modify "$dedicated" connection.autoconnect yes
+    nmcli connection modify "$dedicated" connection.autoconnect yes \
+        ipv4.ignore-auto-dns no ipv4.dns-priority -100 \
+        ipv6.dns-priority -100
     nmcli connection up "$dedicated" ifname "$customer_if" >/dev/null ||
-        echo "[!] Customer profile '$dedicated' did not activate yet; check its cable/DHCP" >&2
+        { if [[ "$(cat "/sys/class/net/$customer_if/carrier" 2>/dev/null || true)" == "1" ]]; then
+              echo "[!] Customer profile '$dedicated' failed to activate despite carrier" >&2
+              return 1
+          fi
+          echo "[*] Customer profile '$dedicated' awaits cable/DHCP" >&2; }
 }
 # END INSTALL_NM_FUNCTION
 
@@ -583,9 +697,17 @@ ensure_customer_nm_profile "${CUSTOMER_IF:-eth0}"
 # before the kernel's initial route lookup. A policy rule on that mark is all
 # the steering needed; no packet-marking firewall rules are involved.
 #
-cat > /usr/local/sbin/tailscale-5g-manager <<'EOF'
+manager_tmp="$(mktemp /usr/local/sbin/.tailscale-5g-manager.XXXXXX)"
+trap 'rm -f "$manager_tmp"' EXIT
+cat > "$manager_tmp" <<'EOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
+
+ROUTING_VERSION="__CT_ROUTING_VERSION__"
+if [[ "${1:-}" == --version ]]; then
+    printf '%s\n' "$ROUTING_VERSION"
+    exit 0
+fi
 
 CONFIG_FILE="${TAILSCALE_5G_CONFIG:-/etc/default/tailscale-5g-routing}"
 source "$CONFIG_FILE"
@@ -602,12 +724,17 @@ SYS_CLASS_NET="${TAILSCALE_5G_SYS_CLASS_NET:-/sys/class/net}"
 selected="customer"
 customer_failures=0
 customer_successes=0
+lte_failures=0
 cellular_last_check=0
+cellular_last_recovery=0
 cellular_api_disabled=0
 DONGLE_CONFIG_BIN="${DONGLE_CONFIG_BIN:-/usr/local/sbin/dongle-config}"
 COLD_STANDBY="${COLD_STANDBY:-yes}"
 COLD_STANDBY_RECHECK_SECONDS="${COLD_STANDBY_RECHECK_SECONDS:-300}"
 COLD_STANDBY_WAKE_SECONDS="${COLD_STANDBY_WAKE_SECONDS:-60}"
+LTE_RECOVERY_FAILURES="${LTE_RECOVERY_FAILURES:-3}"
+LTE_RECOVERY_COOLDOWN_SECONDS="${LTE_RECOVERY_COOLDOWN_SECONDS:-300}"
+LTE_RECOVERY_SETTLE_SECONDS="${LTE_RECOVERY_SETTLE_SECONDS:-3}"
 
 log()
 {
@@ -640,9 +767,9 @@ save_state()
 {
     local tmp
     tmp="$(mktemp "${STATE_DIR}/state.XXXXXX")"
-    printf 'selected=%q\ncustomer_failures=%q\ncustomer_successes=%q\ncellular_last_check=%q\ncellular_api_disabled=%q\n' \
-        "$selected" "$customer_failures" "$customer_successes" \
-        "$cellular_last_check" "$cellular_api_disabled" > "$tmp"
+    printf 'selected=%q\ncustomer_failures=%q\ncustomer_successes=%q\nlte_failures=%q\ncellular_last_check=%q\ncellular_last_recovery=%q\ncellular_api_disabled=%q\n' \
+        "$selected" "$customer_failures" "$customer_successes" "$lte_failures" \
+        "$cellular_last_check" "$cellular_last_recovery" "$cellular_api_disabled" > "$tmp"
     chmod 0600 "$tmp"
     mv -f "$tmp" "$STATE_FILE"
 }
@@ -734,14 +861,16 @@ configure_nm_profile()
             reactivate=1
         fi
     fi
-    # Never take resolvers from the dongle lease. They would sit beside the
-    # customer's servers and receive customer-internal lookups, such as the
-    # logon script's domain-controller query. Candidate probes are DNS-free and
-    # Tailscale bootstraps its own control-plane resolution.
+    # Permit the dongle's DNS only when no customer profile is active. The
+    # customer's negative DNS priority excludes this server while connected;
+    # if its cable is removed, the dongle resolver keeps Tailscale's control
+    # plane and ordinary public-name lookups working over the LTE gateway.
     current_dns="$(nmcli -g ipv4.ignore-auto-dns connection show "$conn" 2>/dev/null || true)"
-    if [[ "$current_dns" != "yes" ]]; then
-        log "Ignoring lease-supplied DNS on NetworkManager profile '$conn'"
-        nmcli connection modify "$conn" ipv4.ignore-auto-dns yes ipv6.ignore-auto-dns yes
+    if [[ "$current_dns" != "no" ]] ||
+        [[ "$(nmcli -g ipv4.dns-priority connection show "$conn" 2>/dev/null || true)" != "100" ]]; then
+        log "Setting standby DNS priority on NetworkManager profile '$conn'"
+        nmcli connection modify "$conn" ipv4.ignore-auto-dns no \
+            ipv4.dns-priority 100 ipv6.ignore-auto-dns yes
         reactivate=1
     fi
     if (( reactivate )); then
@@ -867,6 +996,57 @@ cold_standby_wake()
     return 0
 }
 
+recover_lte()
+{
+    local iface="$1" now state ip_addr deadline
+    (( lte_failures >= LTE_RECOVERY_FAILURES )) || return 0
+    (( cellular_api_disabled == 0 )) || return 0
+    [[ -n "$iface" ]] && lte_link_ready "$iface" || return 0
+    now="$(date +%s)"
+    (( now - cellular_last_recovery >= LTE_RECOVERY_COOLDOWN_SECONDS )) || return 0
+    cellular_last_recovery="$now"
+    ip_addr="$(interface_ip "$iface")"
+
+    # A peer or control-plane outage with working mobile Internet is not a
+    # reason to interrupt the cellular session. Rebind Tailscale instead.
+    if timeout "${CHECK_TIMEOUT_SECONDS}s" curl -4 --interface "$ip_addr" \
+        --noproxy '*' --silent --show-error --fail \
+        --max-time "$CHECK_TIMEOUT_SECONDS" --output /dev/null \
+        "$CANDIDATE_PROBE_URL"; then
+        log "Mobile Internet works; rebinding Tailscale after $lte_failures failed checks"
+        force_tailscale_rebind
+        return 0
+    fi
+
+    state="$(dongle_connection_state)" || {
+        log "Mobile Internet failed, but the dongle API is unavailable; retrying after cooldown"
+        return 0
+    }
+    log "Mobile Internet failed; reconnecting cellular session (state $state)"
+    if [[ "$state" != 0 ]]; then
+        dongle_rpc DisConnect '{"ReconnectFlag":0}' >/dev/null || {
+            log "Cellular disconnect failed; retrying after cooldown"
+            return 0
+        }
+        sleep "$LTE_RECOVERY_SETTLE_SECONDS"
+    fi
+    dongle_rpc Connect >/dev/null || {
+        log "Cellular connect failed; retrying after cooldown"
+        return 0
+    }
+    deadline=$((SECONDS + COLD_STANDBY_WAKE_SECONDS))
+    while (( SECONDS < deadline )); do
+        state="$(dongle_connection_state)" || break
+        if [[ "$state" == 2 ]]; then
+            log "Cellular session reconnected; rebinding Tailscale"
+            force_tailscale_rebind
+            return 0
+        fi
+        sleep 5
+    done
+    log "Cellular reconnect did not complete; retrying after cooldown"
+}
+
 customer_link_ready()
 {
     [[ -e "${SYS_CLASS_NET}/${CUSTOMER_IF}" ]] &&
@@ -943,6 +1123,7 @@ select_customer()
     delete_rule_priority 4 "$TS_RULE_PRIORITY"
     delete_rule_priority 6 "$TS_RULE_PRIORITY"
     selected="customer"
+    lte_failures=0
     log "Selected customer underlay on $CUSTOMER_IF"
 }
 
@@ -957,6 +1138,7 @@ select_lte()
     ip -6 rule add priority "$TS_RULE_PRIORITY" \
         fwmark "$TS_SOCKET_MARK" prohibit
     selected="lte"
+    lte_failures=0
     log "Selected 5G underlay in table $LTE_TABLE"
 }
 
@@ -976,6 +1158,10 @@ tailscale_green()
     }
     jq -e '.BackendState == "Running"' >/dev/null 2>&1 <<< "$status_json" || {
         log "Tailscale is not Running"
+        return 1
+    }
+    jq -e '.Self.Online == true' >/dev/null 2>&1 <<< "$status_json" || {
+        log "Tailscale control plane reports this device offline"
         return 1
     }
     health="$(jq -r '(.Health // []) | join("; ")' <<< "$status_json" 2>/dev/null || true)"
@@ -1118,6 +1304,11 @@ main()
             fi
         fi
     else
+        if (( current_ok )); then
+            lte_failures=0
+        else
+            (( lte_failures += 1 ))
+        fi
         if customer_candidate_healthy; then
             candidate_ok=1
             (( customer_successes += 1 ))
@@ -1133,6 +1324,8 @@ main()
         log "Customer recovery $customer_successes/$recovery_threshold; LTE green=$current_ok"
         if (( candidate_ok && customer_successes >= recovery_threshold )); then
             if trial_customer; then cold_standby_quiesce "$iface" 1; fi
+        elif (( ! current_ok && ! candidate_ok )); then
+            recover_lte "$iface"
         fi
     fi
 
@@ -1142,7 +1335,12 @@ main()
 main "$@"
 EOF
 
-chmod 0755 /usr/local/sbin/tailscale-5g-manager
+sed -i "s/__CT_ROUTING_VERSION__/${ROUTING_VERSION}/" "$manager_tmp"
+bash -n "$manager_tmp"
+[[ "$(bash "$manager_tmp" --version)" == "$ROUTING_VERSION" ]]
+chmod 0755 "$manager_tmp"
+mv -f "$manager_tmp" /usr/local/sbin/tailscale-5g-manager
+trap - EXIT
 
 #
 # Manager systemd service.
@@ -1211,6 +1409,7 @@ regardless of model:
 
   dongle-config detect                 # USB ID, driver, capabilities, gateway
   dongle-config prelogin-status        # first-use prompt and remaining attempts
+  dongle-config accept-privacy         # clear first-use prompt before login
   dongle-config status
   dongle-config get-lan
   dongle-config set-lan 10.255.254.1 [--start A --end B] [--dry-run]
@@ -1274,6 +1473,9 @@ class Driver:
         """Return available unauthenticated login state (None if unsupported)."""
         return {"privacy_flag": None, "login_remaining": None, "locked_remaining": None}
 
+    def accept_privacy(self):
+        raise DriverError(f"{self.name}: privacy acceptance not supported")
+
     def login(self, password, username="admin"):
         raise DriverError(f"{self.name}: login not implemented")
 
@@ -1308,7 +1510,7 @@ class TclJrdDriver(Driver):
 
     name = "tcl-jrd"
     usb_ids = ("1bbb:0646", "1bbb:0643")
-    capabilities = frozenset({"status", "get-lan", "set-lan", "reboot", "call"})
+    capabilities = frozenset({"accept-privacy", "status", "get-lan", "set-lan", "reboot", "call"})
     factory_lan = "192.168.1.1"
 
     VERIFICATION_KEY = "KSDHSDFOGQ5WERYTUIQWERTYUISDFG1HJZXCVCXBN2GDSMNDHKVKFsVBNf"
@@ -1317,7 +1519,7 @@ class TclJrdDriver(Driver):
     # Pre-login calls always use the default phrase. Which other methods are
     # "free" varies by product, so a call answered "method not found" is
     # retried once with the other phrase and the answer remembered.
-    FREE_APIS = {"GetDeviceSt", "GetPrivacySettings", "GetLoginState", "Login"}
+    FREE_APIS = {"GetDeviceSt", "GetPrivacySettings", "SetPrivacySettings", "GetLoginState", "Login"}
 
     def __init__(self, gateway, source_ip="", debug=False):
         super().__init__(gateway, source_ip, debug)
@@ -1436,6 +1638,13 @@ class TclJrdDriver(Driver):
                 "login_remaining": login.get("LoginRemainingTimes"),
                 "locked_remaining": login.get("LockedRemainingTime")}
 
+    def accept_privacy(self):
+        self._ok(self.call("SetPrivacySettings", {"PrivacyFlag": 1}), "SetPrivacySettings")
+        privacy = self._ok(self.call("GetPrivacySettings"), "GetPrivacySettings")
+        if privacy.get("PrivacyFlag") != 1:
+            raise DriverError(f"SetPrivacySettings did not set PrivacyFlag: {privacy}")
+        return {"privacy_flag": 1}
+
     def login(self, password, username="admin"):
         salt = self._ok(self.call("GetDeviceSt"), "GetDeviceSt")["Salt"]
         hashed = self._hash_password(password, salt)
@@ -1548,6 +1757,7 @@ def main():
     sub.add_parser("detect", help="show USB ID, driver, capabilities, and gateway as JSON")
     sub.add_parser("probe", aliases=["salt"], help="check the API answers without logging in")
     sub.add_parser("prelogin-status", help="show first-use prompt and login attempts without logging in")
+    sub.add_parser("accept-privacy", help="accept the dongle first-use privacy prompt without logging in")
     sub.add_parser("login-test", help="log in and out")
     sub.add_parser("status", help="model-specific status")
     sub.add_parser("get-lan", help="LAN address and DHCP pool")
@@ -1595,6 +1805,13 @@ def main():
     if args.cmd == "prelogin-status":
         try:
             print(json.dumps(drv.prelogin_status(), indent=2))
+        except (DriverError, ValueError, json.JSONDecodeError) as exc:
+            raise SystemExit(str(exc)) from None
+        return
+
+    if args.cmd == "accept-privacy":
+        try:
+            print(json.dumps(drv.accept_privacy(), indent=2))
         except (DriverError, ValueError, json.JSONDecodeError) as exc:
             raise SystemExit(str(exc)) from None
         return
@@ -1651,15 +1868,16 @@ systemctl daemon-reload
 systemctl enable tailscaled.service
 systemctl enable --now tailscale-5g-manager.timer
 
-systemctl restart tailscaled.service
-
-sleep 2
+if [[ "$mode" == full ]]; then
+    systemctl restart tailscaled.service
+    sleep 2
+fi
 
 systemctl start tailscale-5g-manager.service
 
 # Standardise the dongle LAN now that the tool is installed and the manager
 # has brought the USB router profile up.
-configure_dongle "$dongle_password"
+if [[ "$mode" == full ]]; then configure_dongle "$dongle_password"; fi
 
 echo
 echo "============================================================"

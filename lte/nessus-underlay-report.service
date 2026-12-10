@@ -1,0 +1,16 @@
+[Unit]
+Description=Report CTDropbox Tailscale underlay to Sensor Proxy
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/ctdropbox-status
+EnvironmentFile=-/etc/default/nessus-underlay-report
+ExecStart=/usr/bin/python3 /usr/local/lib/ctdropbox/nessus-underlay-report.py
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

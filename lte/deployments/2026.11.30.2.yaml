@@ -1,0 +1,8 @@
+release: 2026.11.30.2
+installer_sha256: b370aab7f5f20b53afcbe05f04cf40f6e4e2e3ca683b7112d8c52061b2a1abd9
+audited_at_utc: 2026-11-30T18:46:37Z
+verified_online: [2, 4, 5, 6, 7, 8, 9, 10, 13, 20, 37, 43, 44, 46, 47, 49, 50, 51, 54, 55, 56, 57, 58]
+pending_online_without_ssh: [19]
+pending_offline: [3, 11, 12, 16, 17, 18, 24, 34, 36, 39, 48, 52, 53]
+pending_not_in_tailnet_view: [1, 14, 15, 21, 22, 23, 25, 26, 27, 28, 29, 30, 31, 32, 33, 35, 38, 40, 41, 42]
+excluded_by_request: [45]

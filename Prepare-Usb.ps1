@@ -50,7 +50,7 @@ $passwordAgain = [regex]::Match($preseed, '(?m)^d-i passwd/user-password-again p
 if (-not $password -or $password -eq 'changeme' -or $password -ne $passwordAgain) {
     throw 'Set the same non-default Kali user password in both lines of your local preseed copy.'
 }
-foreach ($setting in @('d-i apt-setup/use_mirror boolean false', 'd-i pkgsel/upgrade select none', 'in-target /bin/sh /root/late-upgrade.sh', 'cp /cdrom/deployment/install-nessus.sh /target/root/install-nessus.sh', 'cp /cdrom/deployment/sensorproxy-ca.pem /target/etc/nessus-sensor-proxy-ca.pem', 'cp /cdrom/deployment/lte/install-tailscale-5g-routing.sh /target/root/lte/install-tailscale-5g-routing.sh', 'cp /cdrom/deployment/lte/install-ctdropbox-status.sh /target/root/lte/install-ctdropbox-status.sh', 'cp /cdrom/deployment/lte/ctdropbox-status.py /target/root/lte/ctdropbox-status.py')) {
+foreach ($setting in @('d-i apt-setup/use_mirror boolean false', 'd-i pkgsel/upgrade select none', 'in-target /bin/sh /root/late-upgrade.sh', 'cp /cdrom/deployment/install-nessus.sh /target/root/install-nessus.sh', 'cp /cdrom/deployment/sensorproxy-ca.pem /target/etc/nessus-sensor-proxy-ca.pem', 'cp /cdrom/deployment/lte/install-tailscale-5g-routing.sh /target/root/lte/install-tailscale-5g-routing.sh', 'cp /cdrom/deployment/lte/install-ctdropbox-status.sh /target/root/lte/install-ctdropbox-status.sh', 'cp /cdrom/deployment/lte/ctdropbox-status.py /target/root/lte/ctdropbox-status.py', 'cp /cdrom/deployment/lte/install-nessus-underlay-report.sh /target/root/lte/install-nessus-underlay-report.sh', 'cp /cdrom/deployment/lte/nessus-underlay-report.py /target/root/lte/nessus-underlay-report.py', 'cp /cdrom/deployment/lte/nessus-underlay-report.service /target/root/lte/nessus-underlay-report.service')) {
     if (-not $preseed.Contains($setting)) {
         throw "The selected preseed is missing: $setting"
     }
@@ -66,25 +66,23 @@ if ($secrets -match 'replace-me') {
 if ($secrets -notmatch "(?m)^TENABLE_LINK_KEY='[A-Za-z0-9]{64}'[ \t]*$") {
     throw 'TENABLE_LINK_KEY must be the current 64-character Tenable VM scanner linking key.'
 }
-if ($secrets -match '(?m)^CT_STATUS_TOKENS_JSON=') {
-    $statusTokensLine = [regex]::Match($secrets, "(?m)^CT_STATUS_TOKENS_JSON='([^']*)'[ \t]*$")
-    if (-not $statusTokensLine.Success) {
-        throw 'CT_STATUS_TOKENS_JSON must be a single-quoted JSON object in deployment.env.'
-    }
-    try {
-        $statusTokens = $statusTokensLine.Groups[1].Value | ConvertFrom-Json -ErrorAction Stop
-    } catch {
-        throw 'CT_STATUS_TOKENS_JSON is not valid JSON.'
-    }
-    if ($statusTokens -isnot [pscustomobject]) {
-        throw 'CT_STATUS_TOKENS_JSON must be a JSON object.'
-    }
-    foreach ($entry in $statusTokens.PSObject.Properties) {
-        if ($entry.Name -notmatch '^CTDropbox[0-9]+$' -or
-            $entry.Value -isnot [string] -or
-            $entry.Value -notmatch '^[A-Za-z0-9_-]{32,}$') {
-            throw 'CT_STATUS_TOKENS_JSON must map CTDropbox names to per-device tokens of at least 32 safe characters.'
-        }
+$postScriptText = Convert-ToLf ([System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'preseed_post.sh')))
+$embeddedTokens = [regex]::Match($postScriptText, "(?m)^status_tokens_json='([^']+)'[ \t]*$")
+if (-not $embeddedTokens.Success) {
+    throw 'preseed_post.sh must contain the CTDropbox1-100 status token map.'
+}
+try {
+    $statusTokens = $embeddedTokens.Groups[1].Value | ConvertFrom-Json -ErrorAction Stop
+} catch {
+    throw 'preseed_post.sh contains invalid status token JSON.'
+}
+if ($statusTokens -isnot [pscustomobject] -or @($statusTokens.PSObject.Properties).Count -ne 100) {
+    throw 'preseed_post.sh must contain exactly 100 device status tokens.'
+}
+foreach ($number in 1..100) {
+    $token = $statusTokens.PSObject.Properties["CTDropbox$number"].Value
+    if ($token -isnot [string] -or $token -notmatch '^[A-Za-z0-9_-]{32,}$') {
+        throw "preseed_post.sh is missing a valid status token for CTDropbox$number."
     }
 }
 
@@ -94,12 +92,17 @@ $grubText = [System.IO.File]::ReadAllText($grubConfig)
 if (-not $grubText.Contains($needle) -and -not $grubText.Contains($replacement)) {
     throw "Expected boot parameter was not found in $grubConfig; this ISO layout needs review."
 }
-
 $blockStart = '# BEGIN KaliUnattended UEFI entry'
 $blockEnd = '# END KaliUnattended UEFI entry'
 if ($grubText.Contains($blockStart) -ne $grubText.Contains($blockEnd)) {
     throw "Incomplete KaliUnattended boot entry in $grubConfig. Restore the original ISO files before retrying."
 }
+if ($grubText.Contains($blockStart) -and $grubText.IndexOf($blockEnd, $grubText.IndexOf($blockStart)) -lt 0) {
+    throw "Malformed KaliUnattended boot entry in $grubConfig. Restore the original ISO files before retrying."
+}
+
+$utf8 = [System.Text.UTF8Encoding]::new($false)
+
 $customGrub = @'
 # BEGIN KaliUnattended UEFI entry
 menuentry 'Kali unattended install (hostname in installer)' --id=kaliunattended {
@@ -112,22 +115,24 @@ set timeout=2
 # END KaliUnattended UEFI entry
 '@
 
-$utf8 = [System.Text.UTF8Encoding]::new($false)
 [System.IO.File]::WriteAllText((Join-Path $root 'preseed.cfg'), $preseed.Trim() + "`n", $utf8)
 
 $deployment = Join-Path $root 'deployment'
 New-Item -ItemType Directory -Path $deployment -Force | Out-Null
 foreach ($name in @('late-upgrade.sh', 'preseed_post.sh', 'install-nessus.sh', 'logon-script.sh')) {
-    $scriptText = Convert-ToLf ([System.IO.File]::ReadAllText((Join-Path $PSScriptRoot $name)))
+    $scriptText = if ($name -eq 'preseed_post.sh') { $postScriptText } else {
+        Convert-ToLf ([System.IO.File]::ReadAllText((Join-Path $PSScriptRoot $name)))
+    }
     [System.IO.File]::WriteAllText((Join-Path $deployment $name), $scriptText, $utf8)
 }
 $lteDeployment = Join-Path $deployment 'lte'
 New-Item -ItemType Directory -Path $lteDeployment -Force | Out-Null
-foreach ($name in @('install-tailscale-5g-routing.sh', 'install-ctdropbox-status.sh', 'ctdropbox-status.py')) {
+foreach ($name in @('install-tailscale-5g-routing.sh', 'install-ctdropbox-status.sh', 'ctdropbox-status.py', 'install-nessus-underlay-report.sh', 'nessus-underlay-report.py', 'nessus-underlay-report.service')) {
     $scriptText = Convert-ToLf ([System.IO.File]::ReadAllText((Join-Path $PSScriptRoot "lte/$name")))
     [System.IO.File]::WriteAllText((Join-Path $lteDeployment $name), $scriptText, $utf8)
 }
-[System.IO.File]::WriteAllText((Join-Path $deployment 'deployment.env'), $secrets.TrimEnd() + "`n", $utf8)
+$usbSecrets = [regex]::Replace($secrets, '(?m)^CT_STATUS_TOKENS_JSON=.*(?:\n|$)', '')
+[System.IO.File]::WriteAllText((Join-Path $deployment 'deployment.env'), $usbSecrets.TrimEnd() + "`n", $utf8)
 [System.IO.File]::WriteAllText((Join-Path $deployment 'sensorproxy-ca.pem'), $sensorProxyCa.TrimEnd() + "`n", $utf8)
 
 $configFiles = @(Get-ChildItem -LiteralPath (Join-Path $root 'boot/grub') -Filter '*.cfg' -File -Recurse)

@@ -82,6 +82,14 @@ def current_path():
     try:
         match = re.search(r"^selected=(customer|lte)$", STATE_FILE.read_text(), re.MULTILINE)
     except OSError:
+        # Devices without the fallback manager can still report their current
+        # customer path. Check the route a marked Tailscale socket would use;
+        # leave other or ambiguous routes unknown.
+        route = run("ip", "-4", "route", "get", "1.1.1.1", "mark", "0x80000")
+        if route and route.returncode == 0:
+            match = re.search(r"\bdev\s+(\S+)", route.stdout)
+            if match and match.group(1) == CUSTOMER_IF:
+                return "customer"
         return "unknown"
     return {"customer": "customer", "lte": "mobile"}.get(match.group(1), "unknown") if match else "unknown"
 
